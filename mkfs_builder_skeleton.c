@@ -32,7 +32,7 @@ typedef struct {
     uint64_t data_region_blocks;
     uint64_t root_inode;
     uint64_t mtime_epoch;
-    uint32_t flags;  // Fixed typo: was "flgs"
+    uint32_t flags;  
     uint32_t checksum;
 } superblock_t;
 #pragma pack(pop)
@@ -106,45 +106,43 @@ void dirent_checksum_finalize(dirent64_t* de) {
     de->checksum = x;
 }
 
-int main(int argc, char *argv[]) {  
-    crc32_init();
+int parse_arguments(int argc, char *argv[], char **image_name, uint32_t *size_kib, uint32_t *inode_count) {
+    *image_name = NULL;
+    *size_kib = 0;
+    *inode_count = 0;
     
-    // Parse CLI parameters
-    char *image_name = NULL;
-    uint32_t size_kib = 0;
-    uint32_t inode_count = 0;
-    
-    // Simple CLI parsing (you may want to make this more robust)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--image") == 0 && i + 1 < argc) {
-            image_name = argv[i + 1];
+            *image_name = argv[i + 1];
             i++;
         } else if (strcmp(argv[i], "--size-kib") == 0 && i + 1 < argc) {
-            size_kib = atoi(argv[i + 1]);
+            *size_kib = atoi(argv[i + 1]);
             i++;
         } else if (strcmp(argv[i], "--inodes") == 0 && i + 1 < argc) {
-            inode_count = atoi(argv[i + 1]);
+            *inode_count = atoi(argv[i + 1]);
             i++;
         }
     }
     
-    
-    if (!image_name) {
+   
+    if (!*image_name) {
         fprintf(stderr, "Error: --image parameter required\n");
         return 1;
     }
-    
-    if (size_kib < 180 || size_kib > 4096) {
+    if (*size_kib < 180 || *size_kib > 4096) {
         fprintf(stderr, "Error: --size-kib must be between 180 and 4096\n");
         return 1;
     }
-
-    if (inode_count < 128 || inode_count > 512) {
+    if (*inode_count < 128 || *inode_count > 512) {
         fprintf(stderr, "Error: --inodes must be between 128 and 512\n");
         return 1;
     }
     
-    // Initialize superblock
+    return 0;
+}
+
+
+superblock_t create_superblock(uint32_t size_kib, uint32_t inode_count) {
     superblock_t superblock;
     memset(&superblock, 0, sizeof(superblock));
     
@@ -163,58 +161,52 @@ int main(int argc, char *argv[]) {
     superblock.data_region_blocks = superblock.total_blocks - superblock.data_region_start;
     superblock.root_inode = ROOT_INO;
     superblock.mtime_epoch = time(NULL);
-    superblock.flags = 0;  
+    superblock.flags = 0;
     
     superblock_crc_finalize(&superblock);
     
+    return superblock;
+}
+
+inode_t create_root_inode(uint64_t data_region_start) {
+    inode_t root_inode;
+    memset(&root_inode, 0, sizeof(root_inode));
     
-    inode_t *inode_table = calloc(inode_count, sizeof(inode_t));
-    if (!inode_table) {
-        fprintf(stderr, "Failed to allocate inode table\n");
-        return 1;
-    }
+    root_inode.mode = 0040000;
+    root_inode.links = 2;
+    root_inode.uid = 0;
+    root_inode.gid = 0;
+    root_inode.size_bytes = BS;
+    root_inode.atime = time(NULL);
+    root_inode.mtime = time(NULL);
+    root_inode.ctime = time(NULL);
+    root_inode.direct[0] = data_region_start;
+    root_inode.proj_id = 0;
     
+    inode_crc_finalize(&root_inode);
     
-    inode_table[0].mode = 0040000;
-    inode_table[0].links = 2;
-    inode_table[0].uid = 0;  
-    inode_table[0].gid = 0;
-    inode_table[0].size_bytes = BS;
-    inode_table[0].atime = time(NULL);
-    inode_table[0].mtime = time(NULL);
-    inode_table[0].ctime = time(NULL);
-    inode_table[0].direct[0] = superblock.data_region_start;
-    inode_table[0].proj_id = 0;  
+    return root_inode;
+}
+
+
+dirent64_t create_dirent(uint32_t inode_no, const char *name) {
+    dirent64_t entry;
+    memset(&entry, 0, sizeof(entry));
     
-    inode_crc_finalize(&inode_table[0]);
+    entry.inode_no = inode_no;
+    entry.type = 2;
+    strcpy(entry.name, name);
+    dirent_checksum_finalize(&entry);
     
-    
-    dirent64_t dot_entry, dotdot_entry;
-    memset(&dot_entry, 0, sizeof(dot_entry));
-    memset(&dotdot_entry, 0, sizeof(dotdot_entry));
-    
-    dot_entry.inode_no = ROOT_INO;
-    dot_entry.type = 2;
-    strcpy(dot_entry.name, ".");
-    dirent_checksum_finalize(&dot_entry);
-    
-    dotdot_entry.inode_no = ROOT_INO;
-    dotdot_entry.type = 2;
-    strcpy(dotdot_entry.name, "..");  
-    dirent_checksum_finalize(&dotdot_entry);
-    
-    
-    uint8_t inode_bitmap[BS] = {0};
-    uint8_t data_bitmap[BS] = {0};
-    
-    inode_bitmap[0] |= 0x01;  
-    data_bitmap[0] |= 0x01;   
-    
-    // Write to file
+    return entry;
+}
+
+
+int write_filesystem_to_file(const char *image_name, superblock_t superblock, 
+                           inode_t *inode_table, dirent64_t dot_entry, dirent64_t dotdot_entry) {
     FILE *fp = fopen(image_name, "wb");
     if (!fp) {
         perror("Failed to create image file");
-        free(inode_table);
         return 1;
     }
     
@@ -224,9 +216,12 @@ int main(int argc, char *argv[]) {
     fwrite(padding, sizeof(padding), 1, fp);
     
     
+    uint8_t inode_bitmap[BS] = {0};
+    inode_bitmap[0] |= 0x01;
     fwrite(inode_bitmap, BS, 1, fp);
     
-    
+    uint8_t data_bitmap[BS] = {0};
+    data_bitmap[0] |= 0x01;
     fwrite(data_bitmap, BS, 1, fp);
     
     
@@ -240,10 +235,44 @@ int main(int argc, char *argv[]) {
     
     size_t used_in_block = sizeof(dot_entry) + sizeof(dotdot_entry);
     size_t padding_size = BS - used_in_block;
-    char data_padding[BS] = {0};  
+    char data_padding[BS] = {0};
     fwrite(data_padding, padding_size, 1, fp);
     
     fclose(fp);
+    return 0;
+}
+
+int main(int argc, char *argv[]) {
+    crc32_init();
+    
+    
+    char *image_name;
+    uint32_t size_kib, inode_count;
+    if (parse_arguments(argc, argv, &image_name, &size_kib, &inode_count) != 0) {
+        return 1;
+    }
+    
+    
+    superblock_t superblock = create_superblock(size_kib, inode_count);
+    
+    
+    inode_t *inode_table = calloc(inode_count, sizeof(inode_t));
+    if (!inode_table) {
+        fprintf(stderr, "Failed to allocate inode table\n");
+        return 1;
+    }
+    inode_table[0] = create_root_inode(superblock.data_region_start);
+    
+    
+    dirent64_t dot_entry = create_dirent(ROOT_INO, ".");
+    dirent64_t dotdot_entry = create_dirent(ROOT_INO, "..");
+    
+    
+    if (write_filesystem_to_file(image_name, superblock, inode_table, dot_entry, dotdot_entry) != 0) {
+        free(inode_table);
+        return 1;
+    }
+    
     free(inode_table);
     
     printf("Filesystem created: %s (%u KB, %u inodes)\n", 
